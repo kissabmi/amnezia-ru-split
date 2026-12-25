@@ -14,16 +14,16 @@ import os
 import shlex
 import shutil
 import signal
-
-FIREWALL_CHAIN = "amnvpn.110.allowNets"
-FIREWALL_TAG = "ryoku-ru-split-web-v1"
-SERVICE = "/etc/systemd/system/amnezia-ru-split-direct.service"
-TIMER = "/etc/systemd/system/amnezia-ru-split-direct.timer"
 import subprocess
 import tempfile
 from pathlib import Path
 
-IP = "/usr/bin/ip"
+FIREWALL_CHAIN = "amnvpn.110.allowNets"
+FIREWALL_TAG = "ryoku-ru-split-web-v1"
+FIREWALL_BATCH_SIZE = 64
+SERVICE = "/etc/systemd/system/amnezia-ru-split-direct.service"
+TIMER = "/etc/systemd/system/amnezia-ru-split-direct.timer"
+BIN_PATH = "/usr/sbin:/sbin:/usr/bin:/bin"
 PROTOCOL = 186
 METRIC = 42760
 OWNER = "/usr/local/libexec/amnezia-ru-split"
@@ -33,17 +33,65 @@ DISPATCHER = "/etc/NetworkManager/dispatcher.d/90-amnezia-ru-split"
 ENDPOINTS = "/etc/amnezia-ru-split/vpn-endpoints"
 HEALTH_HOSTS = "/etc/amnezia-ru-split/health-hosts"
 PROTECTED = ["1.1.1.1", "8.8.8.8"]
+VPN_DEV_PREFIXES = ("amn", "wg", "tun", "tap")
+SYSTEMD_RUN_DIR = Path("/run/systemd/system")
+
+# IANA IPv4 Special-Purpose Address Registry ranges that must never bypass the VPN.
+NON_PUBLIC_V4 = (
+    ipaddress.IPv4Network("0.0.0.0/8"),  # This network (RFC 1122)
+    ipaddress.IPv4Network("10.0.0.0/8"),  # Private-Use (RFC 1918)
+    ipaddress.IPv4Network("100.64.0.0/10"),  # Shared Address Space / CGNAT (RFC 6598)
+    ipaddress.IPv4Network("127.0.0.0/8"),  # Loopback (RFC 1122)
+    ipaddress.IPv4Network("169.254.0.0/16"),  # Link-Local (RFC 3927)
+    ipaddress.IPv4Network("172.16.0.0/12"),  # Private-Use (RFC 1918)
+    ipaddress.IPv4Network("192.0.0.0/24"),  # IETF Protocol Assignments (RFC 6890)
+    ipaddress.IPv4Network("192.0.2.0/24"),  # TEST-NET-1 (RFC 5737)
+    ipaddress.IPv4Network("192.88.99.0/24"),  # 6to4 Relay Anycast (RFC 7526)
+    ipaddress.IPv4Network("192.168.0.0/16"),  # Private-Use (RFC 1918)
+    ipaddress.IPv4Network("198.18.0.0/15"),  # Benchmarking (RFC 2544)
+    ipaddress.IPv4Network("198.51.100.0/24"),  # TEST-NET-2 (RFC 5737)
+    ipaddress.IPv4Network("203.0.113.0/24"),  # TEST-NET-3 (RFC 5737)
+    ipaddress.IPv4Network("224.0.0.0/4"),  # Multicast (RFC 5771)
+    ipaddress.IPv4Network("240.0.0.0/4"),  # Reserved / Broadcast (RFC 1112)
+)
 
 
-def command(args: list[str], timeout: int = 20) -> str:
+def resolve_bin(name: str) -> str:
+    """Resolve a system executable from trusted sbin/bin directories."""
+    found = shutil.which(name, path=BIN_PATH)
+    if not found:
+        raise RuntimeError(f"Required executable not found in {BIN_PATH}: {name}")
+    return found
+
+
+def command(args: list[str], timeout: int = 20, input_text: str | None = None) -> str:
     result = subprocess.run(
-        args, capture_output=True, text=True, timeout=timeout, check=False
+        args,
+        input=input_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
     )
     if result.returncode:
         raise RuntimeError(
             f"{Path(args[0]).name} exit={result.returncode}: {result.stderr.strip()[:300]}"
         )
     return result.stdout.strip()
+
+
+def systemctl_best_effort(*subargs: str, timeout: int = 15) -> None:
+    """Run systemctl with check=False when available (never crashes uninstall on missing units)."""
+    systemctl = shutil.which("systemctl", path=BIN_PATH)
+    if not systemctl:
+        return
+    subprocess.run(
+        [systemctl, *subargs],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
 
 
 def config_lines(path: str) -> list[str]:
@@ -55,14 +103,44 @@ def config_lines(path: str) -> list[str]:
     return [line for line in lines if line]
 
 
+def is_public_ipv4_network(
+    net: ipaddress.IPv4Network | ipaddress.IPv6Network,
+) -> bool:
+    if not isinstance(net, ipaddress.IPv4Network):
+        return False
+    if (
+        not net.is_global
+        or net.is_private
+        or net.is_multicast
+        or net.is_reserved
+        or net.is_link_local
+        or net.is_loopback
+        or net.is_unspecified
+    ):
+        return False
+    return not any(net.overlaps(special) for special in NON_PUBLIC_V4)
+
+
+def is_public_ipv4_address(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    if not isinstance(address, ipaddress.IPv4Address):
+        return False
+    return is_public_ipv4_network(ipaddress.IPv4Network(f"{address}/32"))
+
+
 def vpn_endpoints() -> list[str]:
     """Public IPv4 addresses of the VPN servers (see ENDPOINTS)."""
-    result = []
+    result: list[str] = []
+    seen: set[str] = set()
     for line in config_lines(ENDPOINTS):
         address = ipaddress.ip_address(line)
-        if address.version != 4 or not address.is_global:
+        if not is_public_ipv4_address(address):
             raise ValueError(f"VPN endpoint must be a public IPv4 address: {line}")
-        result.append(str(address))
+        text = str(address)
+        if text not in seen:
+            seen.add(text)
+            result.append(text)
     return result
 
 
@@ -73,9 +151,14 @@ def networks(path: Path) -> list[str]:
     endpoints = vpn_endpoints()
     result = set()
     for item in data:
-        net = ipaddress.ip_network(item["hostname"], strict=True)
-        if net.version != 4 or not net.is_global or net.prefixlen < 12:
-            raise ValueError("Non-public or overly broad exclusion")
+        if not isinstance(item, dict):
+            raise ValueError("Each exclusion entry must be a JSON object")
+        hostname = item.get("hostname")
+        if not isinstance(hostname, str) or not hostname.strip():
+            raise ValueError("Exclusion hostname must be a non-empty string")
+        net = ipaddress.ip_network(hostname, strict=True)
+        if net.version != 4 or net.prefixlen < 12 or not is_public_ipv4_network(net):
+            raise ValueError(f"Non-public or overly broad exclusion: {hostname}")
         if any(ipaddress.ip_address(ip) in net for ip in PROTECTED + endpoints):
             raise ValueError("Exclusion overlaps a protected VPN/DNS endpoint")
         result.add(str(net))
@@ -99,26 +182,94 @@ def prefix_of(dst: str) -> str:
 def observed() -> list[dict]:
     routes = json.loads(
         command(
-            [IP, "-j", "-4", "route", "show", "table", "main", "proto", str(PROTOCOL)]
+            [
+                resolve_bin("ip"),
+                "-j",
+                "-4",
+                "route",
+                "show",
+                "table",
+                "main",
+                "proto",
+                str(PROTOCOL),
+            ]
         )
     )
     return sorted(
         [
             {"dst": prefix_of(r["dst"]), "gateway": r["gateway"], "dev": r["dev"]}
             for r in routes
-            if r.get("metric") == METRIC
+            if r.get("metric") == METRIC and r.get("gateway") and r.get("dev")
         ],
         key=lambda r: (r["dst"], r["gateway"], r["dev"]),
     )
 
 
+def observed_endpoints() -> list[dict]:
+    """All /32 host routes tagged with our protocol (metric 0) in table main."""
+    routes = json.loads(
+        command(
+            [
+                resolve_bin("ip"),
+                "-j",
+                "-4",
+                "route",
+                "show",
+                "table",
+                "main",
+                "proto",
+                str(PROTOCOL),
+            ]
+        )
+    )
+    result = []
+    for r in routes:
+        if r.get("metric", 0) != 0 or not r.get("gateway") or not r.get("dev"):
+            continue
+        dst = prefix_of(r["dst"])
+        if dst.endswith("/32"):
+            result.append({"dst": dst, "gateway": r["gateway"], "dev": r["dev"]})
+    return sorted(result, key=lambda r: (r["dst"], r["gateway"], r["dev"]))
+
+
+def exact_endpoint_route(dst: str) -> dict | None:
+    """Inspect any existing metric-0 /32 route to dst regardless of protocol."""
+    routes = json.loads(
+        command(
+            [resolve_bin("ip"), "-j", "-4", "route", "show", "table", "main", "to", "exact", dst]
+        )
+    )
+    for r in routes:
+        if r.get("metric", 0) == 0 and r.get("gateway") and r.get("dev"):
+            return {
+                "dst": prefix_of(r["dst"]),
+                "gateway": r["gateway"],
+                "dev": r["dev"],
+                "protocol": str(r.get("protocol", "boot")),
+            }
+    return None
+
+
+def vpn_active() -> bool:
+    """True when an AmneziaVPN tunnel carries split-default or default IPv4 routes."""
+    routes = json.loads(
+        command([resolve_bin("ip"), "-j", "-4", "route", "show", "table", "main"])
+    )
+    return any(
+        r.get("dev", "").startswith("amn")
+        and r.get("dst") in ("default", "0.0.0.0/1", "128.0.0.0/1")
+        for r in routes
+    )
+
+
 def physical_default() -> dict | None:
-    defaults = json.loads(command([IP, "-j", "-4", "route", "show", "default"]))
+    defaults = json.loads(
+        command([resolve_bin("ip"), "-j", "-4", "route", "show", "default"])
+    )
     physical = [
         r
         for r in defaults
-        if r.get("gateway")
-        and not r.get("dev", "").startswith(("amn", "wg", "tun", "tap"))
+        if r.get("gateway") and not r.get("dev", "").startswith(VPN_DEV_PREFIXES)
     ]
     if not physical:
         return None
@@ -129,8 +280,9 @@ def physical_default() -> dict | None:
     return candidates[0]
 
 
-def desired(prefixes: list[str]) -> list[dict]:
-    default = physical_default()
+def desired(prefixes: list[str], default: dict | None = None) -> list[dict]:
+    if default is None:
+        default = physical_default()
     if default is None:
         return []
     return [
@@ -139,45 +291,151 @@ def desired(prefixes: list[str]) -> list[dict]:
     ]
 
 
-def endpoint_routes(action: str) -> None:
-    """Keep host routes to the VPN servers on the physical link.
+def endpoint_plan(
+    action: str,
+    endpoints: list[str],
+    default: dict | None,
+    current_endpoints: list[dict],
+) -> list[dict]:
+    """Compute target /32 endpoint route state.
 
-    The Amnezia daemon reads the default gateway with an 8 KiB netlink buffer.
-    Once the routing table dump outgrows it, the daemon logs "No default gateway
-    available, skipping exclusion route", never excludes the server, and the
-    tunnel's own UDP loops into amn0: no handshake, kill switch blocks the rest.
-    Idempotent; only touches /32 routes tagged with our protocol and metric 0."""
+    - sync/install: keep /32 proto 186 routes for current vpn-endpoints and delete
+      stale /32 proto 186 routes removed from vpn-endpoints. When no physical default
+      route exists, preserve active endpoint routes instead of dropping them.
+    - clear/uninstall: when AmneziaVPN (amn*) is active, hand active server /32 routes
+      over to proto static so the live VPN tunnel stays connected (leaving zero proto
+      186 routes); delete stale routes, and delete all endpoint routes when VPN is off.
+    """
     clearing = action in ("clear", "uninstall")
-    default = None if clearing else physical_default()
-    if default is None and not clearing:
-        return
-    for address in vpn_endpoints():
-        dst = f"{address}/32"
-        ours = json.loads(
-            command(
-                [IP, "-j", "-4", "route", "show", "to", "exact", dst]
-                + ["proto", str(PROTOCOL)]
+    desired_dsts = {f"{ip}/32" for ip in endpoints}
+    plan: list[dict] = []
+
+    if clearing:
+        active_vpn = vpn_active()
+        for r in current_endpoints:
+            if active_vpn and (r["dst"] in desired_dsts or not desired_dsts):
+                plan.append(
+                    {
+                        "dst": r["dst"],
+                        "gateway": r["gateway"],
+                        "dev": r["dev"],
+                        "protocol": "static",
+                    }
+                )
+            else:
+                plan.append({"dst": r["dst"], "absent": True})
+        return plan
+
+    if default is None:
+        for r in current_endpoints:
+            if r["dst"] in desired_dsts:
+                plan.append(
+                    {
+                        "dst": r["dst"],
+                        "gateway": r["gateway"],
+                        "dev": r["dev"],
+                        "protocol": str(PROTOCOL),
+                    }
+                )
+            else:
+                plan.append({"dst": r["dst"], "absent": True})
+        return plan
+
+    for ip in endpoints:
+        plan.append(
+            {
+                "dst": f"{ip}/32",
+                "gateway": default["gateway"],
+                "dev": default["dev"],
+                "protocol": str(PROTOCOL),
+            }
+        )
+    for r in current_endpoints:
+        if r["dst"] not in desired_dsts:
+            plan.append({"dst": r["dst"], "absent": True})
+    return plan
+
+
+def endpoint_snapshot(
+    target_plan: list[dict], current_endpoints: list[dict] | None = None
+) -> list[dict]:
+    """Capture pre-transaction state of every /32 endpoint route touched by target_plan."""
+    if current_endpoints is None:
+        current_endpoints = observed_endpoints()
+    cur_186 = {r["dst"]: r for r in current_endpoints}
+    all_dsts = sorted(set(cur_186) | {item["dst"] for item in target_plan})
+    snapshot: list[dict] = []
+    for dst in all_dsts:
+        if dst in cur_186:
+            r = cur_186[dst]
+            snapshot.append(
+                {
+                    "dst": dst,
+                    "gateway": r["gateway"],
+                    "dev": r["dev"],
+                    "protocol": str(PROTOCOL),
+                }
             )
-        )
-        if clearing:
-            if ours:
-                command([IP, "-4", "route", "del", dst, "proto", str(PROTOCOL)])
+        else:
+            existing = exact_endpoint_route(dst)
+            if existing is not None:
+                snapshot.append(existing)
+            else:
+                snapshot.append({"dst": dst, "absent": True})
+    return snapshot
+
+
+def apply_endpoint_plan(plan: list[dict]) -> None:
+    """Apply endpoint /32 route transitions atomically in a single ip -4 -batch call."""
+    if not plan:
+        return
+    cur_186 = {r["dst"]: r for r in observed_endpoints()}
+    lines: list[str] = []
+    for item in plan:
+        dst = item["dst"]
+        if item.get("absent"):
+            if dst in cur_186:
+                lines.append(f"route del {dst} proto {PROTOCOL}")
             continue
-        if any(
-            r.get("gateway") == default["gateway"] and r.get("dev") == default["dev"]
-            for r in ours
-        ):
-            continue
-        command(
-            [IP, "-4", "route", "replace", dst, "via", default["gateway"]]
-            + ["dev", default["dev"], "proto", str(PROTOCOL)]
+        proto = str(item.get("protocol", PROTOCOL))
+        if proto == str(PROTOCOL):
+            existing = cur_186.get(dst)
+            if (
+                existing is not None
+                and existing["gateway"] == item["gateway"]
+                and existing["dev"] == item["dev"]
+            ):
+                continue
+        else:
+            if dst not in cur_186:
+                existing = exact_endpoint_route(dst)
+                if (
+                    existing is not None
+                    and existing["gateway"] == item["gateway"]
+                    and existing["dev"] == item["dev"]
+                    and existing["protocol"] == proto
+                ):
+                    continue
+        lines.append(
+            f"route replace {dst} via {item['gateway']} dev {item['dev']} proto {proto}"
         )
+    if not lines:
+        return
+    command([resolve_bin("ip"), "-4", "-batch", "-"], input_text="\n".join(lines) + "\n")
+
+
+def endpoint_routes(action: str) -> None:
+    """Reconcile /32 host routes to VPN servers (standalone helper)."""
+    endpoints = vpn_endpoints()
+    default = None if action in ("clear", "uninstall") else physical_default()
+    plan = endpoint_plan(action, endpoints, default, observed_endpoints())
+    apply_endpoint_plan(plan)
 
 
 def change(action: str, route: dict) -> None:
     command(
         [
-            IP,
+            resolve_bin("ip"),
             "-4",
             "route",
             action,
@@ -194,6 +452,28 @@ def change(action: str, route: dict) -> None:
     )
 
 
+def _route_batch_lines(cur: list[dict], target: list[dict]) -> list[str]:
+    cur_by_dst: dict[str, list[dict]] = {}
+    for r in cur:
+        cur_by_dst.setdefault(r["dst"], []).append(r)
+    target_by_dst = {r["dst"]: r for r in target}
+
+    lines: list[str] = []
+    for r in target:
+        if cur_by_dst.get(r["dst"]) != [r]:
+            lines.append(
+                f"route replace {r['dst']} via {r['gateway']} dev {r['dev']} "
+                f"proto {PROTOCOL} metric {METRIC}"
+            )
+    for r in cur:
+        if r["dst"] not in target_by_dst:
+            lines.append(
+                f"route del {r['dst']} via {r['gateway']} dev {r['dev']} "
+                f"proto {PROTOCOL} metric {METRIC}"
+            )
+    return lines
+
+
 def atomic_json(path: Path, value: object) -> None:
     fd, name = tempfile.mkstemp(prefix=".new-", dir=path.parent)
     try:
@@ -206,38 +486,70 @@ def atomic_json(path: Path, value: object) -> None:
         Path(name).unlink(missing_ok=True)
 
 
+def firewall_state() -> tuple[bool, list[list[str]]]:
+    text = command([resolve_bin("iptables"), "-w", "3", "-t", "filter", "-S"])
+    chain_exists = False
+    rules: list[list[str]] = []
+    for line in text.splitlines():
+        parts = shlex.split(line)
+        if len(parts) >= 2 and parts[0] in ("-N", "-P") and parts[1] == FIREWALL_CHAIN:
+            chain_exists = True
+        elif parts[:2] == ["-A", FIREWALL_CHAIN] and FIREWALL_TAG in parts:
+            rules.append(parts[2:])
+    return chain_exists, rules
+
+
 def firewall_rules() -> list[list[str]]:
-    text = command(["/usr/bin/iptables", "-w", "3", "-t", "filter", "-S"])
-    return [
-        parts[2:]
-        for line in text.splitlines()
-        if (parts := shlex.split(line))[:2] == ["-A", FIREWALL_CHAIN]
-        and FIREWALL_TAG in parts
-    ]
+    return firewall_state()[1]
 
 
 def firewall_chain_exists() -> bool:
-    return (
-        subprocess.run(
-            ["/usr/bin/iptables", "-w", "3", "-t", "filter", "-S", FIREWALL_CHAIN],
-            capture_output=True,
-            timeout=20,
-            check=False,
-        ).returncode
-        == 0
-    )
+    return firewall_state()[0]
 
 
-def firewall_sync(rules: list[list[str]]) -> None:
-    if not firewall_chain_exists():
+def _firewall_apply_ops(ops: list[tuple[str, list[str]]]) -> None:
+    if not ops:
+        return
+    restore_bin = resolve_bin("iptables-restore")
+    for start in range(0, len(ops), FIREWALL_BATCH_SIZE):
+        chunk = ops[start : start + FIREWALL_BATCH_SIZE]
+        body = "\n".join(
+            shlex.join([flag, FIREWALL_CHAIN, *rule]) for flag, rule in chunk
+        )
+        payload = f"*filter\n{body}\nCOMMIT\n"
+        try:
+            command([restore_bin, "--noflush", "-w", "3"], input_text=payload)
+        except RuntimeError:
+            if not firewall_chain_exists():
+                return  # Amnezia firewall went down mid-sync; rules return on next sync
+            raise
+
+
+def firewall_sync(rules: list[list[str]], *, add_only: bool = False) -> None:
+    exists, current = firewall_state()
+    if not exists:
         return  # Amnezia firewall is down (VPN off); rules return on the next sync
-    current = firewall_rules()
-    for rule in current:
-        if rule not in rules:
-            command(["/usr/bin/iptables", "-w", "3", "-D", FIREWALL_CHAIN, *rule])
+    target_set = {tuple(r) for r in rules}
+    current_set = {tuple(r) for r in current}
+    ops: list[tuple[str, list[str]]] = []
+
+    if not add_only:
+        kept: set[tuple[str, ...]] = set()
+        for rule in current:
+            key = tuple(rule)
+            if key not in target_set or key in kept:
+                ops.append(("-D", rule))
+            else:
+                kept.add(key)
+
+    added: set[tuple[str, ...]] = set()
     for rule in rules:
-        if rule not in current:
-            command(["/usr/bin/iptables", "-w", "3", "-A", FIREWALL_CHAIN, *rule])
+        key = tuple(rule)
+        if key not in current_set and key not in added:
+            ops.append(("-A", rule))
+            added.add(key)
+
+    _firewall_apply_ops(ops)
 
 
 def web_rules(target: list[dict]) -> list[list[str]]:
@@ -265,17 +577,83 @@ def web_rules(target: list[dict]) -> list[list[str]]:
     ]
 
 
-def transition(target: list[dict]) -> None:
-    before_routes = observed()
-    before_firewall = firewall_rules()
+def _rollback_steps(
+    before_routes: list[dict],
+    before_endpoints: list[dict] | None,
+    before_firewall: list[list[str]],
+) -> list[str]:
+    """Best-effort isolated rollback of firewall, direct routes, and endpoint routes."""
+    errors: list[str] = []
+    # 1. Restore old ACCEPT rules first so restored routes never blackhole.
+    try:
+        firewall_sync(before_firewall, add_only=True)
+    except Exception as error:
+        errors.append(f"firewall(add): {error}")
+    # 2. Restore direct routes regardless of firewall rollback status.
+    try:
+        routes_transition(before_routes)
+    except Exception as error:
+        errors.append(f"routes: {error}")
+    # 3. Restore endpoint routes regardless of previous steps.
+    if before_endpoints is not None:
+        try:
+            apply_endpoint_plan(before_endpoints)
+        except Exception as error:
+            errors.append(f"endpoints: {error}")
+    # 4. Remove newly added ACCEPT rules after new routes are gone.
+    try:
+        firewall_sync(before_firewall)
+    except Exception as error:
+        errors.append(f"firewall(cleanup): {error}")
+    return errors
+
+
+def rollback_state(
+    before_routes: list[dict],
+    before_endpoints: list[dict] | None,
+    before_firewall: list[list[str]],
+) -> None:
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        errors = _rollback_steps(before_routes, before_endpoints, before_firewall)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    if errors:
+        raise RuntimeError("Rollback incomplete: " + "; ".join(errors))
+
+
+def transition(
+    target: list[dict],
+    target_endpoints: list[dict] | None = None,
+    *,
+    before_routes: list[dict] | None = None,
+    before_endpoints: list[dict] | None = None,
+    before_firewall: list[list[str]] | None = None,
+) -> None:
+    if before_routes is None:
+        before_routes = observed()
+    if before_endpoints is None and target_endpoints is not None:
+        before_endpoints = endpoint_snapshot(target_endpoints)
+    if before_firewall is None:
+        before_firewall = firewall_rules()
+
+    target_fw = web_rules(target)
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
     try:
         try:
+            # Add ACCEPT rules BEFORE adding routes so direct traffic never hits the kill switch.
+            firewall_sync(target_fw, add_only=True)
+            if target_endpoints is not None:
+                apply_endpoint_plan(target_endpoints)
             routes_transition(target)
-            firewall_sync(web_rules(target))
-        except BaseException:
-            firewall_sync(before_firewall)
-            routes_transition(before_routes)
+            # Remove obsolete ACCEPT rules AFTER obsolete routes are gone.
+            firewall_sync(target_fw)
+        except BaseException as exc:
+            rb_errors = _rollback_steps(before_routes, before_endpoints, before_firewall)
+            if rb_errors:
+                raise RuntimeError(
+                    "Rollback incomplete: " + "; ".join(rb_errors)
+                ) from exc
             raise
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -283,29 +661,41 @@ def transition(target: list[dict]) -> None:
 
 def routes_transition(target: list[dict]) -> None:
     before = observed()
-    removed: list[dict] = []
-    added: list[dict] = []
+    lines = _route_batch_lines(before, target)
+    if not lines:
+        return
     try:
-        for route in before:
-            if route not in target:
-                change("del", route)
-                removed.append(route)
-        for route in target:
-            if route not in before:
-                change("add", route)
-                added.append(route)
+        command(
+            [resolve_bin("ip"), "-4", "-batch", "-"],
+            input_text="\n".join(lines) + "\n",
+        )
     except BaseException:
-        errors = []
-        for route in reversed(added):
-            try:
-                change("del", route)
-            except RuntimeError as error:
-                errors.append(str(error))
-        for route in removed:
-            try:
-                change("add", route)
-            except RuntimeError as error:
-                errors.append(str(error))
+        errors: list[str] = []
+        try:
+            cur = observed()
+            rb_lines = _route_batch_lines(cur, before)
+            if rb_lines:
+                try:
+                    command(
+                        [resolve_bin("ip"), "-4", "-batch", "-"],
+                        input_text="\n".join(rb_lines) + "\n",
+                    )
+                except RuntimeError:
+                    cur_after = observed()
+                    for route in cur_after:
+                        if route not in before:
+                            try:
+                                change("del", route)
+                            except RuntimeError as error:
+                                errors.append(str(error))
+                    for route in before:
+                        if route not in cur_after:
+                            try:
+                                change("replace", route)
+                            except RuntimeError as error:
+                                errors.append(str(error))
+        except RuntimeError as error:
+            errors.append(str(error))
         if errors:
             raise RuntimeError(
                 "Route rollback needs attention: " + "; ".join(errors)
@@ -314,18 +704,25 @@ def routes_transition(target: list[dict]) -> None:
 
 
 def health() -> dict:
-    route = json.loads(command([IP, "-j", "-4", "route", "get", "1.1.1.1"]))[0]
+    ip_bin = resolve_bin("ip")
+    curl_bin = resolve_bin("curl")
+    route = json.loads(command([ip_bin, "-j", "-4", "route", "get", "1.1.1.1"]))[0]
     if route.get("dev") != "amn0":
         raise RuntimeError("Default traffic is not on the existing VPN")
     egress = command(
         [
-            "/usr/bin/curl",
+            curl_bin,
             "-4",
             "--noproxy",
             "*",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "-fsS",
             "--max-time",
             "12",
+            "--",
             "https://api.ipify.org",
         ]
     )
@@ -336,12 +733,18 @@ def health() -> dict:
         )
     result: dict = {"vpn_egress": egress, "direct_hosts": {}}
     for host in config_lines(HEALTH_HOSTS):
-        code = command(
+        if any(ch.isspace() for ch in host) or "://" in host or host.startswith("-"):
+            raise ValueError(f"Invalid health host: {host!r}")
+        out = command(
             [
-                "/usr/bin/curl",
+                curl_bin,
                 "-4",
                 "--noproxy",
                 "*",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
                 "-sS",
                 "-L",
                 "--max-time",
@@ -349,30 +752,55 @@ def health() -> dict:
                 "-o",
                 "/dev/null",
                 "-w",
-                "%{http_code}",
+                "%{http_code} %{remote_ip}",
+                "--",
                 "https://" + host,
             ]
         )
+        parts = out.split()
+        code = parts[0] if parts else ""
+        remote_ip = parts[1] if len(parts) >= 2 else ""
         result["direct_hosts"][host] = code
         if code != "200":
             raise RuntimeError(f"Direct HTTPS check failed: {host} status={code}")
+        if not remote_ip:
+            raise RuntimeError(
+                f"Direct HTTPS check could not determine remote IP for {host}"
+            )
+        ipaddress.IPv4Address(remote_ip)
+        host_route = json.loads(command([ip_bin, "-j", "-4", "route", "get", remote_ip]))[0]
+        if host_route.get("dev", "").startswith(VPN_DEV_PREFIXES):
+            raise RuntimeError(
+                f"Direct host {host} ({remote_ip}) routed via VPN ({host_route.get('dev')}), not direct"
+            )
     return result
 
 
 def persistence(routes_path: Path) -> None:
-    paths = [Path(OWNER), Path(ROUTES), Path(DISPATCHER), Path(SERVICE), Path(TIMER)]
-    if any(p.exists() or p.is_symlink() for p in paths):
+    routes_target = Path(ROUTES)
+    same_routes = (
+        not routes_target.is_symlink()
+        and routes_target.exists()
+        and routes_path.resolve() == routes_target.resolve()
+    )
+    check_paths = [Path(OWNER), Path(DISPATCHER), Path(SERVICE), Path(TIMER)]
+    if not same_routes:
+        check_paths.append(routes_target)
+    if any(p.exists() or p.is_symlink() for p in check_paths):
         raise RuntimeError("Existing installation; refusing to overwrite")
-    created = []
+
+    paths = [Path(OWNER), routes_target, Path(DISPATCHER), Path(SERVICE), Path(TIMER)]
+    created: list[Path] = []
     try:
         for p in paths:
             p.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(Path(__file__).resolve(), paths[0])
         created.append(paths[0])
         paths[0].chmod(0o755)
-        shutil.copyfile(routes_path, paths[1])
-        created.append(paths[1])
-        paths[1].chmod(0o644)
+        if not same_routes:
+            shutil.copyfile(routes_path, paths[1])
+            created.append(paths[1])
+            paths[1].chmod(0o644)
         paths[2].write_text(
             '#!/usr/bin/python3\nimport os, sys\nif len(sys.argv)>2 and sys.argv[2] in {"up", "down", "dhcp4-change", "connectivity-change", "vpn-up", "vpn-down"}:\n    os.execv("'
             + OWNER
@@ -394,23 +822,14 @@ def persistence(routes_path: Path) -> None:
         created.append(paths[4])
         for p in paths[3:]:
             p.chmod(0o644)
-        command(["/usr/bin/systemctl", "daemon-reload"])
-        command(["/usr/bin/systemctl", "enable", "--now", Path(TIMER).name])
+        systemctl = resolve_bin("systemctl")
+        command([systemctl, "daemon-reload"])
+        command([systemctl, "enable", "--now", Path(TIMER).name])
     except BaseException:
-        subprocess.run(
-            ["/usr/bin/systemctl", "disable", "--now", Path(TIMER).name],
-            capture_output=True,
-            timeout=15,
-            check=False,
-        )
+        systemctl_best_effort("disable", "--now", Path(TIMER).name)
         for p in reversed(created):
             p.unlink(missing_ok=True)
-        subprocess.run(
-            ["/usr/bin/systemctl", "daemon-reload"],
-            capture_output=True,
-            timeout=15,
-            check=False,
-        )
+        systemctl_best_effort("daemon-reload")
         raise
 
 
@@ -418,7 +837,20 @@ def terminate(_signum: int, _frame: object) -> None:
     raise KeyboardInterrupt("Interrupted; rolling back the current operation")
 
 
-def main() -> None:
+def _recover_pending(pending: Path, marker: Path) -> None:
+    raw = json.loads(pending.read_text())
+    if isinstance(raw, dict):
+        interrupted_routes = raw.get("routes", [])
+        interrupted_endpoints = raw.get("endpoints")
+    else:
+        interrupted_routes = raw
+        interrupted_endpoints = None
+    transition(interrupted_routes, interrupted_endpoints)
+    atomic_json(marker, interrupted_routes)
+    pending.unlink()
+
+
+def main(argv: list[str] | None = None) -> None:
     signal.signal(signal.SIGTERM, terminate)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -426,13 +858,13 @@ def main() -> None:
     )
     parser.add_argument("--routes", type=Path, default=Path(ROUTES))
     parser.add_argument("--state", type=Path, default=Path(STATE))
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.action == "health":
         print(json.dumps(health(), indent=2))
         return
-    prefixes = [] if args.action in ["clear", "uninstall"] else networks(args.routes)
-    target = [] if args.action in ["clear", "uninstall"] else desired(prefixes)
     if args.action == "plan":
+        prefixes = networks(args.routes)
+        target = desired(prefixes)
         print(
             json.dumps(
                 {
@@ -447,9 +879,6 @@ def main() -> None:
         return
     if os.geteuid() != 0:
         raise SystemExit("Administrator confirmation required; plan is read-only")
-    if args.action == "uninstall":
-        command(["/usr/bin/systemctl", "disable", "--now", Path(TIMER).name])
-        command(["/usr/bin/systemctl", "stop", Path(SERVICE).name])
     if args.state.is_symlink():
         raise RuntimeError("Unsafe state directory")
     args.state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -460,33 +889,49 @@ def main() -> None:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if args.action == "sync" and not args.routes.exists():
             return  # A queued dispatcher run must not resurrect an uninstalled setup.
-        endpoint_routes(args.action)
+        clearing = args.action in ("clear", "uninstall")
+        prefixes = [] if clearing else networks(args.routes)
         marker = args.state / "owned.json"
         pending = args.state / "pending.json"
         if pending.exists():
-            interrupted_before = json.loads(pending.read_text())
-            transition(interrupted_before)
-            atomic_json(marker, interrupted_before)
-            pending.unlink()
-        target = [] if args.action in ["clear", "uninstall"] else desired(prefixes)
+            _recover_pending(pending, marker)
+        default = None if clearing else physical_default()
+        target = [] if clearing else desired(prefixes, default)
         before = observed()
-        if before and not marker.exists():
+        if not clearing and before and not marker.exists():
             raise RuntimeError("Unclaimed tagged routes exist; refusing to adopt them")
-        atomic_json(args.state / "pending.json", before)
+        cur_endpoints = observed_endpoints()
+        endpoints = vpn_endpoints()
+        target_endpoints = endpoint_plan(args.action, endpoints, default, cur_endpoints)
+        before_endpoints = endpoint_snapshot(target_endpoints, cur_endpoints)
+        _, before_firewall = firewall_state()
+        atomic_json(
+            pending,
+            {"routes": before, "endpoints": before_endpoints},
+        )
         try:
-            transition(target)
+            transition(
+                target,
+                target_endpoints,
+                before_routes=before,
+                before_endpoints=before_endpoints,
+                before_firewall=before_firewall,
+            )
             if args.action == "install":
                 if not target:
                     raise RuntimeError("No physical gateway")
                 print(json.dumps(health()), flush=True)
                 persistence(args.routes)
             elif args.action == "uninstall":
-                for name in [DISPATCHER, OWNER, ROUTES, ENDPOINTS, SERVICE, TIMER]:
+                systemctl_best_effort("disable", "--now", Path(TIMER).name)
+                systemctl_best_effort("stop", Path(SERVICE).name)
+                for name in [DISPATCHER, OWNER, ROUTES, SERVICE, TIMER]:
                     Path(name).unlink(missing_ok=True)
-                command(["/usr/bin/systemctl", "daemon-reload"])
+                if SYSTEMD_RUN_DIR.is_dir():
+                    command([resolve_bin("systemctl"), "daemon-reload"])
             atomic_json(marker, target)
         except BaseException:
-            transition(before)
+            rollback_state(before, before_endpoints, before_firewall)
             atomic_json(marker, before)
             pending.unlink(missing_ok=True)
             print(
